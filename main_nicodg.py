@@ -1,10 +1,5 @@
 #!/usr/bin/env python3
-"""
-Full Pipeline: Poison Encodings -> Reconstruct -> Generate Synthetic Data -> Train ResNet -> Test on Real Data.
-Correction:
-1. Skips generation if folder exists.
-2. Loads Test data correctly from H5 files.
-"""
+
 from __future__ import annotations
 import argparse
 import os
@@ -25,7 +20,6 @@ import h5py
 import numpy as np
 import pandas as pd
 
-# --- Framework Imports ---
 try:
     import torch
     import torch.nn as nn
@@ -45,7 +39,6 @@ except ImportError:
     HAS_SD = False
     print("!! Warning: 'model.stable_diffusion.generation' not found. Mocking generation for testing.")
 
-# --------------------------- Utility & Stats ---------------------------
 
 def set_seed(seed: int = 42):
     random.seed(seed)
@@ -82,7 +75,6 @@ def robust_flag(values: np.ndarray, k: float) -> np.ndarray:
     thresh = med + k * (deviation if deviation > 0 else 1e-12)
     return values > thresh
 
-# --------------------------- Data Structures ---------------------------
 
 @dataclass
 class ClientSpec:
@@ -116,11 +108,6 @@ def discover_files(enc_dir: Path) -> List[Tuple[str, str, Path]]:
     return files
 
 def load_vectors(path: Path) -> np.ndarray:
-    """
-    Simplified Load:
-    1. Load (N, 77, 768)
-    2. Average dim 0 -> (1, 77, 768)
-    """
     try:
         with h5py.File(path, 'r') as f:
             keys = list(f.keys())
@@ -165,7 +152,6 @@ def build_clients(enc_dir: Path, cat2id: Dict[str, int], num_clients: int) -> Li
             cid += 1
     return clients
 
-# --------------------------- Poisoning ---------------------------
 
 def apply_poisoning(clients: List[ClientData], pct_clients: int, pct_data: int, 
                    poison_mode: str, noise_scale: float, cat2id: Dict[str, int]):
@@ -215,7 +201,6 @@ def apply_poisoning(clients: List[ClientData], pct_clients: int, pct_data: int,
             
     return gt_pairs
 
-# --------------------------- Defense & Reconstruction ---------------------------
 
 def get_summaries(clients, cat2id):
     summ = []
@@ -298,7 +283,6 @@ def apply_reconstruction(clients, flags, cat2id):
             count += 1
     print(f"  -> Successfully reconstructed {count} pairs.")
 
-# --------------------------- Generation ---------------------------
 
 def generate_training_set(clients: List[ClientData], output_dir: Path, total_images_per_cat: int):
     """
@@ -318,7 +302,6 @@ def generate_training_set(clients: List[ClientData], output_dir: Path, total_ima
     
     print(f"\n[Generation] Generating synthetic training data in {output_dir}...")
     
-    # 1. Count how many clients share each domain/category to split the workload
     workload_map = defaultdict(int) # (domain, cat) -> count_of_clients
     for c in clients:
         d = c.client.domain
@@ -354,7 +337,6 @@ def generate_training_set(clients: List[ClientData], output_dir: Path, total_ima
             pbar.update(1)
     pbar.close()
 
-# --------------------------- ResNet Training ---------------------------
 
 class NICOTrainDataset(Dataset):
     """
@@ -383,7 +365,6 @@ class NICOTrainDataset(Dataset):
             return img, label
         except: return torch.zeros(3,224,224), label
 
-# [FIX 2] New H5 Test Dataset Class
 class NICOH5TestDataset(Dataset):
     def __init__(self, h5_root_base, domains, transform=None):
         """
@@ -397,11 +378,9 @@ class NICOH5TestDataset(Dataset):
         self._scan_h5_files()
 
     def _scan_h5_files(self):
-        # Convert Path object to string if necessary
         base_str = str(self.h5_root_base)
         
         for domain in self.domains:
-            # Construct path: ../NICO_DG_h5/actual_images/DOMAIN/test
             test_dir = os.path.join(base_str, domain, "test")
             
             if not os.path.exists(test_dir):
@@ -414,7 +393,6 @@ class NICOH5TestDataset(Dataset):
 
             h5_files = glob.glob(os.path.join(test_dir, "*.h5"))
             if not h5_files:
-                # print(f"Warning: No .h5 files found in {test_dir}")
                 continue
                 
             for fpath in h5_files:
@@ -554,7 +532,6 @@ def main():
     args = parser.parse_args()
     set_seed(42)
     
-    print("\n[1] Loading Data...")
     cat_df = pd.read_csv(args.cat_csv)
     cat2id = {norm_cat(r['category']): int(r['id']) for _, r in cat_df.iterrows()}
     
@@ -567,7 +544,6 @@ def main():
     # Extract unique domains for test loader
     unique_domains = list(set(c.client.domain for c in clients))
     
-    print(f"\n[2] Poisoning ({args.pct_clients}% Clients, {args.pct_data}% Categories)...")
     poisoned_clients = copy.deepcopy(clients)
     gt_pairs = apply_poisoning(poisoned_clients, args.pct_clients, args.pct_data, 
                                args.poison_mode, args.noise_scale, cat2id)
@@ -582,13 +558,11 @@ def main():
             print("\n[3b] Running Reconstruction...")
             apply_reconstruction(poisoned_clients, flags, cat2id)
     else:
-        print("\n[3] Defense Disabled.")
+        print("\n Defense Disabled.")
 
-    print("\n[4] Generating Synthetic Dataset...")
     gen_path = Path(args.generated_dir)
     generate_training_set(poisoned_clients, gen_path, args.total_images_per_cat)
     
-    print("\n[5] Training ResNet...")
     acc = train_resnet(gen_path, Path(args.real_images_dir), cat2id, unique_domains,
                        epochs=args.epochs, lr=args.lr)
     

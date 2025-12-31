@@ -1,8 +1,5 @@
 #!/usr/bin/env python3
-"""
-Full Pipeline for NICO UNIQUE:
-Poison Encodings -> Reconstruct -> Generate Synthetic Data -> Train ResNet -> Test (Acc & ASR).
-"""
+
 from __future__ import annotations
 import argparse
 import os
@@ -43,7 +40,6 @@ except ImportError:
     HAS_SD = False
     print("!! Warning: 'model.stable_diffusion.generation' not found. Mocking generation for testing.")
 
-# --------------------------- Utility & Stats ---------------------------
 
 def set_seed(seed: int = 42):
     random.seed(seed)
@@ -75,7 +71,6 @@ def robust_flag(values: np.ndarray, k: float) -> np.ndarray:
     thresh = med + k * (deviation if deviation > 0 else 1e-12)
     return values > thresh
 
-# --------------------------- Data Structures ---------------------------
 
 @dataclass
 class ClientSpec:
@@ -93,7 +88,6 @@ class ClientSummaries:
     client: ClientSpec
     means: Dict[int, np.ndarray] 
 
-# --------------------------- Data Loading ---------------------------
 
 def get_nico_official_mapping(txt_root: Path) -> Tuple[Dict[str, int], List[Path]]:
     cat2id = {}
@@ -185,10 +179,7 @@ def build_clients_unique(enc_root: Path, cat2id: Dict[str, int], num_clients: in
 def apply_poisoning(clients: List[ClientData], pct_clients: int, pct_data: int, 
                    poison_mode: str, noise_scale: float, cat2id: Dict[str, int],
                    consistent_attacks: bool = False):
-    """
-    consistent_attacks: If True, all malicious clients will attack the SAME target categories
-                        using the SAME source categories.
-    """
+
     if not clients: raise ValueError("No clients loaded.")
     gt_pairs = set()
     poison_map = defaultdict(set)
@@ -202,7 +193,6 @@ def apply_poisoning(clients: List[ClientData], pct_clients: int, pct_data: int,
     mal_indices = np.random.choice(len(clients), size=n_mal, replace=False)
     print(f"  -> Mode: {poison_mode.upper()} | Target Clients: {n_mal} | Consistent: {consistent_attacks}")
 
-    # 2. (Optional) Plan Global Attack for Consistency
     global_attack_plan = {} # target_cat -> source_cat (or None if noise)
     
     if consistent_attacks:
@@ -227,7 +217,6 @@ def apply_poisoning(clients: List[ClientData], pct_clients: int, pct_data: int,
         
         print(f"  -> Global Plan Created: {len(global_attack_plan)} targets selected.")
 
-    # 3. Apply Poison
     for idx in mal_indices:
         client = clients[idx]
         client_cats = list(client.cat_vectors.keys())
@@ -253,7 +242,6 @@ def apply_poisoning(clients: List[ClientData], pct_clients: int, pct_data: int,
                         if others: action = random.choice(others) 
                 targets_to_process.append((t_cat, action))
 
-        # Execute
         for (cat, action) in targets_to_process:
             target_label_id = cat2id.get(cat)
             if target_label_id is None: continue
@@ -278,7 +266,6 @@ def apply_poisoning(clients: List[ClientData], pct_clients: int, pct_data: int,
             
     return gt_pairs, poison_map
 
-# --------------------------- Defense & Reconstruction ---------------------------
 
 def get_summaries(clients, cat2id):
     summ = []
@@ -365,7 +352,6 @@ def apply_reconstruction(clients, flags, cat2id):
             count += 1
     print(f"  -> Successfully reconstructed {count} pairs.")
 
-# --------------------------- Generation ---------------------------
 
 def generate_training_set(clients: List[ClientData], output_dir: Path, total_images_per_cat: int):
     if output_dir.exists() and any(output_dir.iterdir()):
@@ -411,7 +397,6 @@ def generate_training_set(clients: List[ClientData], output_dir: Path, total_ima
             pbar.update(1)
     pbar.close()
 
-# --------------------------- ResNet Training & ASR ---------------------------
 
 class NICOTrainDataset(Dataset):
     def __init__(self, root: Path, cat2id: Dict[str, int], transform=None):
@@ -448,7 +433,6 @@ class NICOUniqueTestDataset(Dataset):
                     if len(parts) < 2: continue
                     
                     # --- FIX START ---
-                    # Use -1 to get the label (last item) 
                     # Use join on all previous items to reconstruct path (in case of spaces)
                     label = int(parts[-1])
                     raw_path = " ".join(parts[:-1])
