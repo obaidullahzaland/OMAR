@@ -20,6 +20,7 @@ import h5py
 import numpy as np
 import pandas as pd
 
+# --- Framework Imports ---
 try:
     import torch
     import torch.nn as nn
@@ -39,6 +40,7 @@ except ImportError:
     HAS_SD = False
     print("!! Warning: 'model.stable_diffusion.generation' not found. Mocking generation for testing.")
 
+# --------------------------- Utility & Stats ---------------------------
 
 def set_seed(seed: int = 42):
     random.seed(seed)
@@ -76,6 +78,7 @@ def robust_flag(values: np.ndarray, k: float) -> np.ndarray:
     return values > thresh
 
 
+
 @dataclass
 class ClientSpec:
     id: int
@@ -92,7 +95,6 @@ class ClientSummaries:
     client: ClientSpec
     means: Dict[int, np.ndarray] 
 
-# --------------------------- Data Loading & Partitioning ---------------------------
 
 def discover_files(enc_dir: Path) -> List[Tuple[str, str, Path]]:
     files = []
@@ -115,11 +117,9 @@ def load_vectors(path: Path) -> np.ndarray:
             data = f[k][:]
         
         embeddings_tensor = torch.tensor(data, dtype=torch.float32)
-        # Handle shape
         if embeddings_tensor.ndim == 2 and embeddings_tensor.shape[0] == 77:
             embeddings_tensor = embeddings_tensor.unsqueeze(0)
             
-        # Average across the n samples (dim=0) -> (1, 77, 768)
         mean_embeddings = torch.mean(embeddings_tensor, dim=0, keepdim=True)
         return mean_embeddings.numpy()
         
@@ -153,8 +153,11 @@ def build_clients(enc_dir: Path, cat2id: Dict[str, int], num_clients: int) -> Li
     return clients
 
 
+# --- Modified apply_poisoning function to include domain-specific printing ---
+
 def apply_poisoning(clients: List[ClientData], pct_clients: int, pct_data: int, 
-                   poison_mode: str, noise_scale: float, cat2id: Dict[str, int]):
+                   poison_mode: str, noise_scale: float, cat2id: Dict[str, int],
+                   blend_alpha: float = 0.6, alie_z: float = 1.5, ipm_epsilon: float = 0.5):
     if not clients: raise ValueError("No clients loaded.")
     gt_pairs = set()
     
@@ -166,8 +169,28 @@ def apply_poisoning(clients: List[ClientData], pct_clients: int, pct_data: int,
     mal_indices = np.random.choice(len(clients), size=n_mal, replace=False)
     print(f"  -> Mode: {poison_mode.upper()} | Target Clients: {n_mal}")
 
+    # --- Pre-computations for Coordinated Attacks ---
+    sybil_noise = {}
+    category_stats = {}
+    
+    if poison_mode in ['alie', 'ipm']:
+        cat_all_vecs = defaultdict(list)
+        for c in clients:
+            for cat, vec in c.cat_vectors.items():
+                cat_all_vecs[cat].append(vec)
+        
+        for cat, vecs in cat_all_vecs.items():
+            arr = np.stack(vecs)
+            category_stats[cat] = {
+                'mean': np.mean(arr, axis=0),
+                'std': np.std(arr, axis=0)
+            }
+
+    # --- Apply Attacks ---
     for idx in mal_indices:
         client = clients[idx]
+        dom = client.client.domain
+        cid_id = client.client.id
         cats = list(client.cat_vectors.keys())
         if not cats: continue
         
@@ -181,13 +204,54 @@ def apply_poisoning(clients: List[ClientData], pct_clients: int, pct_data: int,
             X = client.cat_vectors[cat] 
             other_cats = [c for c in cats if c != cat]
             
-            if poison_mode in ['flip', 'strong_flip', 'mixed']:
+            # 1. Concept Blending (Mixup)
+            if poison_mode == 'blend':
+                if other_cats:
+                    tgt = random.choice(other_cats)
+                    print(f"      [Poison] Client {cid_id} ({dom}): Blending '{cat}' with '{tgt}'")
+                    E_target = client.cat_vectors[tgt]
+                    client.cat_vectors[cat] = blend_alpha * X + (1.0 - blend_alpha) * E_target
+
+            # 1b. STRONG Concept Blending
+            elif poison_mode == 'strong_blend':
+                if other_cats:
+                    tgt = random.choice(other_cats)
+                    print(f"      [Poison] Client {cid_id} ({dom}): Strong Blending '{cat}' with '{tgt}'")
+                    E_target = client.cat_vectors[tgt]
+                    overshoot_factor = 1.5 
+                    poisoned_vec = X + overshoot_factor * (E_target - X)
+                    norm_original = np.linalg.norm(X)
+                    norm_poisoned = np.linalg.norm(poisoned_vec)
+                    client.cat_vectors[cat] = poisoned_vec * (norm_original / (norm_poisoned + 1e-12))
+
+            # 2. Distributed Sybil Attack
+            elif poison_mode == 'sybil':
+                if cat not in sybil_noise:
+                    sybil_noise[cat] = np.random.normal(0, noise_scale, X.shape)
+                client.cat_vectors[cat] = X + sybil_noise[cat]
+
+            # 3. Stealthy Byzantine (ALIE)
+            elif poison_mode == 'alie':
+                if cat in category_stats:
+                    mu = category_stats[cat]['mean']
+                    sigma = category_stats[cat]['std']
+                    client.cat_vectors[cat] = mu - alie_z * sigma
+
+            # 4. [NEW - IPM] Inner Product Manipulation / Fall of Empires
+            elif poison_mode == 'ipm':
+                if cat in category_stats:
+                    mu = category_stats[cat]['mean']
+                    client.cat_vectors[cat] = -ipm_epsilon * mu
+
+            # Original Logic 
+            elif poison_mode in ['flip', 'strong_flip', 'mixed']:
                 do_flip = True
                 if poison_mode == 'mixed' and random.random() > 0.5:
                     do_flip = False
                 
                 if do_flip and other_cats:
                     tgt = random.choice(other_cats)
+                    print(f"      [Poison] Client {cid_id} ({dom}): Flipping '{cat}' to '{tgt}'")
                     client.cat_vectors[cat] = client.cat_vectors[tgt].copy()
                 elif not do_flip:
                      noise = np.random.normal(0, noise_scale, X.shape)
@@ -197,7 +261,7 @@ def apply_poisoning(clients: List[ClientData], pct_clients: int, pct_data: int,
                 noise = np.random.normal(0, noise_scale, X.shape)
                 client.cat_vectors[cat] = X + noise
 
-            gt_pairs.add((client.client.id, cid_val))
+            gt_pairs.add((cid_id, cid_val))
             
     return gt_pairs
 
@@ -213,7 +277,7 @@ def get_summaries(clients, cat2id):
         summ.append(ClientSummaries(c.client, means))
     return summ
 
-def run_defense(summaries, eps=1e-8, k1=3.5, knn_k=4, percentile=0.95):
+def run_defense(summaries, layers_mode='both', eps=1e-8, k1=3.5, knn_k=4, percentile=0.95):
     flags = set()
     by_cat = defaultdict(list)
     for s in summaries:
@@ -224,24 +288,29 @@ def run_defense(summaries, eps=1e-8, k1=3.5, knn_k=4, percentile=0.95):
         ids = [x[0] for x in items]
         mus = np.stack([x[1] for x in items]) 
         mus_norm = l2_normalize(mus, eps=eps)
+        num_items = len(items)
         
-        # Layer 1
-        mu_glob = np.median(mus_norm, axis=0)
-        dists = np.array([cosine_distance(m, mu_glob) for m in mus_norm])
-        f1 = robust_flag(dists, k1)
+        f1 = np.zeros(num_items, dtype=bool)
+        f3 = np.zeros(num_items, dtype=bool)
         
-        # Layer 3
-        sims = mus_norm @ mus_norm.T
-        D = 1.0 - sims
-        knn_scores = []
-        for i in range(len(items)):
-            row = np.delete(D[i], i)
-            row.sort()
-            knn_scores.append(np.sum(row[:knn_k]))
-        thr = np.quantile(knn_scores, percentile)
+        if layers_mode in ['1', 'both']:
+            mu_glob = np.median(mus_norm, axis=0)
+            dists = np.array([cosine_distance(m, mu_glob) for m in mus_norm])
+            f1 = robust_flag(dists, k1)
+        
+        if layers_mode in ['3', 'both']:
+            sims = mus_norm @ mus_norm.T
+            D = 1.0 - sims
+            knn_scores = []
+            for i in range(len(items)):
+                row = np.delete(D[i], i)
+                row.sort()
+                knn_scores.append(np.sum(row[:knn_k]))
+            thr = np.quantile(knn_scores, percentile)
+            f3 = np.array(knn_scores) > thr
         
         for i, idx in enumerate(ids):
-            if f1[i] or knn_scores[i] > thr:
+            if f1[i] or f3[i]:
                 flags.add((idx, c))
     return flags
 
@@ -285,10 +354,6 @@ def apply_reconstruction(clients, flags, cat2id):
 
 
 def generate_training_set(clients: List[ClientData], output_dir: Path, total_images_per_cat: int):
-    """
-    Generates images. Checks if output_dir exists and is populated to skip generation.
-    """
-    # [FIX 1] Check if already generated
     if output_dir.exists() and any(output_dir.iterdir()):
         print(f"\n[Generation] Directory {output_dir} exists and is not empty. Skipping generation.")
         return
@@ -302,7 +367,7 @@ def generate_training_set(clients: List[ClientData], output_dir: Path, total_ima
     
     print(f"\n[Generation] Generating synthetic training data in {output_dir}...")
     
-    workload_map = defaultdict(int) # (domain, cat) -> count_of_clients
+    workload_map = defaultdict(int)
     for c in clients:
         d = c.client.domain
         for cat in c.cat_vectors:
@@ -339,9 +404,6 @@ def generate_training_set(clients: List[ClientData], output_dir: Path, total_ima
 
 
 class NICOTrainDataset(Dataset):
-    """
-    Dataset for the GENERATED training data (PNG files).
-    """
     def __init__(self, root: Path, cat2id: Dict[str, int], transform=None):
         self.samples = []
         self.transform = transform
@@ -367,10 +429,6 @@ class NICOTrainDataset(Dataset):
 
 class NICOH5TestDataset(Dataset):
     def __init__(self, h5_root_base, domains, transform=None):
-        """
-        h5_root_base: Path up to ../NICO_DG_h5/actual_images
-        domains: List of domains to include in test set
-        """
         self.h5_root_base = h5_root_base
         self.domains = domains
         self.transform = transform
@@ -379,33 +437,23 @@ class NICOH5TestDataset(Dataset):
 
     def _scan_h5_files(self):
         base_str = str(self.h5_root_base)
-        
         for domain in self.domains:
             test_dir = os.path.join(base_str, domain, "test")
-            
             if not os.path.exists(test_dir):
-                # Fallback: check if .h5 files are directly in domain folder
                 test_dir = os.path.join(base_str, domain)
-            
             if not os.path.exists(test_dir):
-                print(f"Warning: Test directory not found for domain {domain}: {test_dir}")
                 continue
 
             h5_files = glob.glob(os.path.join(test_dir, "*.h5"))
-            if not h5_files:
-                continue
+            if not h5_files: continue
                 
             for fpath in h5_files:
                 try:
                     with h5py.File(fpath, 'r') as hf:
-                        if 'images' not in hf or 'labels' not in hf:
-                            continue
-                        
+                        if 'images' not in hf or 'labels' not in hf: continue
                         imgs = hf['images'][:]
                         lbls = hf['labels'][:]
-                        
-                        if len(imgs) != len(lbls):
-                            continue
+                        if len(imgs) != len(lbls): continue
                         
                         for i in range(len(imgs)):
                             self.samples.append({
@@ -413,13 +461,9 @@ class NICOH5TestDataset(Dataset):
                                 'label': int(lbls[i]),
                                 'source': fpath
                             })
-                except Exception as e:
-                    print(f"Failed to read H5 file {fpath}: {e}")
+                except Exception as e: pass
 
-        print(f"  Test dataset loaded with {len(self.samples)} images across {len(self.domains)} domains.")
-
-    def __len__(self):
-        return len(self.samples)
+    def __len__(self): return len(self.samples)
 
     def __getitem__(self, idx):
         item = self.samples[idx]
@@ -439,9 +483,7 @@ class NICOH5TestDataset(Dataset):
         except Exception as e:
             image = Image.new('RGB', (224, 224))
 
-        if self.transform:
-            image = self.transform(image)
-
+        if self.transform: image = self.transform(image)
         return image, label
 
 def train_resnet(train_path: Path, test_path: Path, cat2id: Dict[str, int], domains: List[str], epochs=5, batch_size=32, lr=0.001):
@@ -460,12 +502,8 @@ def train_resnet(train_path: Path, test_path: Path, cat2id: Dict[str, int], doma
         transforms.Normalize([0.485, 0.456, 0.406], [0.229, 0.224, 0.225])
     ])
     
-    # [FIX 2] Use different classes for Train (PNGs) and Test (H5s)
     train_set = NICOTrainDataset(train_path, cat2id, transform=tf_train)
     test_set = NICOH5TestDataset(test_path, domains, transform=tf_test)
-    
-    print(f"  -> Train Samples: {len(train_set)}")
-    print(f"  -> Test Samples:  {len(test_set)}")
     
     if len(train_set) < 10:
         print("  !! Not enough training data generated. Skipping.")
@@ -506,23 +544,32 @@ def train_resnet(train_path: Path, test_path: Path, cat2id: Dict[str, int], doma
     print(f"  >> Final Accuracy on Real Data: {acc:.2f}%")
     return acc
 
-# --------------------------- Orchestrator ---------------------------
 
 def main():
     parser = argparse.ArgumentParser()
-    parser.add_argument('--enc_dir', type=str, default='../NICO_DG_h5/sd_encodings')
-    parser.add_argument('--cat_csv', type=str, default='../NICO_DG_h5/actual_images/category_to_id.csv')
-    parser.add_argument('--real_images_dir', type=str, default='../NICO_DG_h5/actual_images')
-    parser.add_argument('--generated_dir', type=str, default='./temp_gen_dataset')
+    parser.add_argument('--enc_dir', type=str, default='path to encodings')
+    parser.add_argument('--cat_csv', type=str, default='path to category mapping csv')
+    parser.add_argument('--real_images_dir', type=str, default='path to real images')
+    parser.add_argument('--generated_dir', type=str, default='genaration path')
     
     parser.add_argument('--clients', type=int, default=12)
     parser.add_argument('--pct_clients', type=int, default=30)
-    parser.add_argument('--pct_data', type=int, default=30)
+    parser.add_argument('--pct_data', type=int, default=60)
     
-    parser.add_argument('--poison_mode', type=str, choices=['flip', 'noise', 'mixed', 'strong_flip', 'none'], default='strong_flip')
+    # [NEW - IPM] Added 'ipm' to choices
+    parser.add_argument('--poison_mode', type=str, 
+                        choices=['flip', 'noise', 'mixed', 'strong_flip', 'none', 'blend', 'sybil', 'alie', 'strong_blend', 'ipm'], 
+                        default='strong_flip')
+
+    parser.add_argument('--blend_alpha', type=float, default=0.6)
+    parser.add_argument('--alie_z', type=float, default=1.5)
+    # [NEW - IPM] Added IPM scaling parameter
+    parser.add_argument('--ipm_epsilon', type=float, default=0.5, 
+                        help="Scaling factor for IPM (Fall of Empires) attack.")
     parser.add_argument('--noise_scale', type=float, default=3.0)
     
     parser.add_argument('--defense', action='store_true')
+    parser.add_argument('--defense_layers', type=str, choices=['1', '3', 'both'], default='both')
     parser.add_argument('--reconstruct', action='store_true')
     
     parser.add_argument('--total_images_per_cat', type=int, default=40)
@@ -532,6 +579,7 @@ def main():
     args = parser.parse_args()
     set_seed(42)
     
+    print("\n[1] Loading Data...")
     cat_df = pd.read_csv(args.cat_csv)
     cat2id = {norm_cat(r['category']): int(r['id']) for _, r in cat_df.iterrows()}
     
@@ -541,28 +589,33 @@ def main():
         print(f"CRITICAL ERROR: No clients loaded. Verify path: {args.enc_dir}")
         return
     
-    # Extract unique domains for test loader
     unique_domains = list(set(c.client.domain for c in clients))
     
+    print(f"\n[2] Poisoning ({args.pct_clients}% Clients, {args.pct_data}% Categories)...")
     poisoned_clients = copy.deepcopy(clients)
+    
+    # [NEW - IPM] Pass ipm_epsilon to apply_poisoning
     gt_pairs = apply_poisoning(poisoned_clients, args.pct_clients, args.pct_data, 
-                               args.poison_mode, args.noise_scale, cat2id)
+                           args.poison_mode, args.noise_scale, cat2id,
+                           args.blend_alpha, args.alie_z, args.ipm_epsilon)
     print(f"    Total Poisoned Pairs (GT): {len(gt_pairs)}")
     
     if args.defense:
-        print("\n[3] Running Defense...")
+        print(f"\n[3] Running Defense (Layers: {args.defense_layers})...")
         summ = get_summaries(poisoned_clients, cat2id)
-        flags = run_defense(summ)
+        flags = run_defense(summ, layers_mode=args.defense_layers)
         print(f"    Detected Flags: {len(flags)}")
         if args.reconstruct:
             print("\n[3b] Running Reconstruction...")
             apply_reconstruction(poisoned_clients, flags, cat2id)
     else:
-        print("\n Defense Disabled.")
+        print("\n[3] Defense Disabled.")
 
+    print("\n[4] Generating Synthetic Dataset...")
     gen_path = Path(args.generated_dir)
     generate_training_set(poisoned_clients, gen_path, args.total_images_per_cat)
     
+    print("\n[5] Training ResNet...")
     acc = train_resnet(gen_path, Path(args.real_images_dir), cat2id, unique_domains,
                        epochs=args.epochs, lr=args.lr)
     
@@ -570,7 +623,7 @@ def main():
         print(f"\n[Cleanup] Removing generated images at {gen_path}...")
         shutil.rmtree(gen_path)
     print(f"\n=== Experiment Complete ===")
-    print(f"Mode: {args.poison_mode} | Defense: {args.defense} | Reconstruct: {args.reconstruct}")
+    print(f"Mode: {args.poison_mode} | Defense: {args.defense} (Layers: {args.defense_layers}) | Reconstruct: {args.reconstruct}")
     print(f"Accuracy: {acc:.2f}%")
 
 if __name__ == "__main__":
